@@ -33,11 +33,10 @@ Returns: (chosen_candidate_dict_or_None, reason_token).
 NER_LABEL_TO_KG_TYPE: dict[str, set[str]] = {
     "PERSON": {"Author"},
     "ORG": {"Author"},
-    # TODO: extend NER_LABEL_TO_KG_TYPE with at minimum the following NER
-    # labels used in the dev/test splits: "GPE", "FOOD", "INGREDIENT",
-    # "TECHNIQUE". Refer to data/README.md for the gold-span NER
-    # label distribution and to the §2.1 schema labels (Recipe, Cuisine,
-    # Ingredient, Author, Technique).
+    "GPE": {"Cuisine"},
+    "FOOD": {"Ingredient", "Cuisine"},
+    "INGREDIENT": {"Ingredient"},
+    "TECHNIQUE": {"Technique"}
 }
 
 
@@ -66,17 +65,71 @@ def disambiguate(
         and count how many doc_resolved node ids appear in it. Highest
         count wins; ties fall through to "nil-ambiguous".
     """
-    # TODO:
     # 1. Empty candidates -> return (None, "nil-no-candidates").
+    if not candidates_:
+        return None, "nil-no-candidates"
+    
     # 2. Length-1 candidates -> return (candidates_[0], "resolved-unique").
-    # 3. Apply NER_LABEL_TO_KG_TYPE filter; on exactly one survivor return
-    #    (survivor, "resolved-by-type").
+    if len(candidates_) == 1:
+        return candidates_[0], "resolved-unique"
+    
+    # Get allowed types from NER_LABEL_TO_KG_TYPE
+    allowed_types = NER_LABEL_TO_KG_TYPE.get(ner_label, set())
+    
+    # 3. Apply NER_LABEL_TO_KG_TYPE filter; on exactly one survivor return (survivor, "resolved-by-type").
+    filtered_by_type = []
+    for cand in candidates_:
+        if any(label in allowed_types for label in cand["labels"]):
+            filtered_by_type.append(cand)
+    if len(filtered_by_type) == 1:
+        return filtered_by_type[0], "resolved-by-type"
+    
     # 4. Apply hierarchical traversal via [:SUBCLASS_OF*0..] over driver;
-    #    on exactly one survivor return (survivor, "resolved-by-hierarchy").
+    filtered_by_hierarchy = []
+    for cand in filtered_by_type if filtered_by_type else candidates_:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (c:Entity {id: $cand_id})
+                MATCH (c)-[:SUBCLASS_OF*0..]->(ancestor:Entity)
+                RETURN collect(labels(ancestor)) AS ancestor_labels
+            """, cand_id=cand["id"])
+            record = result.single()
+            if record:
+                ancestor_label_sets = record["ancestor_labels"]
+                for labels in ancestor_label_sets:
+                    if any(label in allowed_types for label in labels):
+                        filtered_by_hierarchy.append(cand)
+                        break
+    if len(filtered_by_hierarchy) == 1:
+        return filtered_by_hierarchy[0], "resolved-by-hierarchy"
+    
     # 5. Apply co-occurrence ranking against doc_resolved;
-    #    return (winner, "resolved-by-context") when there is a clear winner.
+    # Collect resolved node ids from doc_resolved
+    resolved_node_ids = [r.predicted_node_id for r in doc_resolved if r.predicted_node_id is not None]
+    if not resolved_node_ids:
+        return None, "nil-ambiguous"
+    # For each candidate, count how many resolved nodes are in 1-hop neighbourhood
+    candidate_scores = {}
+    current_candidates = filtered_by_hierarchy if filtered_by_hierarchy else filtered_by_type if filtered_by_type else candidates_
+    for cand in current_candidates:
+        with driver.session() as session:
+            result = session.run("""
+                MATCH (c:Entity {id: $cand_id})
+                MATCH (c)--(neighbor:Entity)
+                RETURN collect(neighbor.id) AS neighbor_ids
+            """, cand_id=cand["id"])
+            record = result.single()
+            neighbor_ids = record["neighbor_ids"] if record else []
+            score = sum(1 for nid in resolved_node_ids if nid in neighbor_ids)
+            candidate_scores[cand["id"]] = (score, cand)
+    # Find max score
+    if not candidate_scores:
+        return None, "nil-ambiguous"
+    max_score = max(score for score, cand in candidate_scores.values())
+    # Collect all candidates with max score
+    top_candidates = [cand for score, cand in candidate_scores.values() if score == max_score]
+    if len(top_candidates) == 1:
+        return top_candidates[0], "resolved-by-context"
+    
     # 6. Otherwise return (None, "nil-ambiguous").
-    raise NotImplementedError(
-        "disambiguate() is not yet implemented — see the Reading's "
-        "Entity Linking and the Lab guide's Disambiguation Strategy section."
-    )
+    return None, "nil-ambiguous"

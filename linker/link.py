@@ -30,16 +30,22 @@ def link(
     Iterate in document order so that doc_resolved grows monotonically and
     the co-occurrence signal builds up as the document is walked.
     """
-    # TODO:
-    # 1. Initialize results = [] and doc_resolved = [].
-    # 2. For each (start, end, surface, ner_label) in ner_spans (in order):
-    #      a. Call candidates(driver, surface).
-    #      b. Call disambiguate(driver, candidates_list, ner_label, doc_resolved).
-    #      c. Construct a LinkResult (predicted_node_id/predicted_type_label
-    #         from the chosen candidate dict, or None on NIL).
-    #      d. Append it to results AND to doc_resolved.
-    # 3. Return results.
-    raise NotImplementedError(
-        "link() is not yet implemented — orchestrate candidates -> disambiguate "
-        "per the Lab guide."
-    )
+    results = []
+    doc_resolved = []
+    for start, end, surface, ner_label in ner_spans:
+        candidates_list = candidates(driver, surface)
+        chosen_candidate, reason = disambiguate(driver, candidates_list, ner_label, doc_resolved)
+        predicted_node_id = chosen_candidate["id"] if chosen_candidate else None
+        predicted_type_label = chosen_candidate["labels"][0] if chosen_candidate else None
+        link_result = LinkResult(
+            doc_id=doc_id,
+            start=start,
+            end=end,
+            surface=surface,
+            predicted_node_id=predicted_node_id,
+            predicted_type_label=predicted_type_label,
+            reason=reason
+        )
+        results.append(link_result)
+        doc_resolved.append(link_result)
+    return results
